@@ -1,0 +1,6 @@
+{
+  "name": "progress-bars",
+  "description": "Live progress bars above the Claude Code prompt for running shell tasks.",
+  "owner": { "name": "Caleb Dougherty" },
+  "plugins": [{ "name": "progress-bars", "source": "./" }]
+}

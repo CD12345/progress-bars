@@ -2,6 +2,7 @@
   "name": "progress-bars",
   "version": "0.1.0",
   "description": "Live progress bars above the prompt for running shell tasks, fed by .progress_<id> files, background-task logs, or both.",
+  "author": { "name": "Caleb Dougherty" },
   "license": "MIT",
   "types": "./types/index.d.ts",
   "userConfig": {
