@@ -243,3 +243,31 @@ test('the indeterminate bar is a third-wide block sweeping left to right, then w
   // Mid-sweep the block is whole: 8 of 24 cells.
   expect(bar(null, 24, 6, false)[1].length).toBe(8)
 })
+
+test('a narrow terminal drops the percentage first, then halves the bar', async ($, on) => {
+  const files: Record<string, string> = { [`${DIR}/.progress_n`]: '@name Build\n@total 10\n@at 4\n' }
+  const clock = world(on, files)
+  on('tool.call', () => new Promise(() => undefined))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  void $.tool.call({ tool: 'Bash', command: 'CLAUDE_PROGRESS_ID=n make', description: 'Make' })
+  await clock.advance(3000)
+
+  const at = (bodyColumns: number) => $.ui.mount({ ...BAND, props: { ...BAND.props, bodyColumns }, surface: 'terminal' })
+
+  const wide = await at(110) // 24-cell bar, percentage shown
+  expect((await wide.find({ type: 'Text', text: /^ +40%$/ }))).toBeDefined()
+  expect((await wide.find({ type: 'Text', text: /^█+▌?$/ }))?.text).toBe('█'.repeat(9) + '▌')
+  await wide.unmount()
+
+  const mid = await at(45) // 10-cell bar would leave the title 16 cells: the percentage goes
+  expect((await mid.find({ type: 'Text', text: /%/ }))).toBeUndefined()
+  expect((await mid.find({ type: 'Text', text: /^█+$/ }))?.text).toBe('████')
+  await mid.unmount()
+
+  const narrow = await at(38) // still cramped without it: the bar halves to 5 cells
+  expect((await narrow.find({ type: 'Text', text: /%/ }))).toBeUndefined()
+  expect((await narrow.find({ type: 'Text', text: /^█+$/ }))?.text).toBe('██')
+  expect((await narrow.find({ type: 'Text', text: /^░+$/ }))?.text).toBe('░░░')
+  await narrow.unmount()
+})

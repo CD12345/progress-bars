@@ -378,13 +378,20 @@ export const register: Register = (on, options) => {
     if (view.rows.length === 0) return next(e)
     const { Box, Button, Text } = s.ui.resolve(e)
     const cols = Math.max(30, e.props.bodyColumns)
-    const barW = cols >= 100 ? 24 : cols >= 70 ? 16 : 10
     // Right-hand cluster, every cell reserved: "  1m05s ████░░░░ ~100% × "
-    // (the spaces around × belong to the button, so they are clickable too)
-    const rightW = SECS_W + 1 + barW + 1 + PCT_W + CLOSE.length
+    // (the spaces around × belong to the button, so they are clickable too).
     // Left side: the cells up to the bar, less the glyph and one spare cell at
     // the end so the line never touches the terminal's last column (that wraps).
-    const leftW = Math.max(0, cols - rightW - 1 - 2)
+    // When the left side would be too cramped for a title, the cluster gives
+    // way: first the percentage goes, then the bar shrinks to half its width.
+    let barW = cols >= 100 ? 24 : cols >= 70 ? 16 : 10
+    let showPct = true
+    const rightOf = () => SECS_W + 1 + barW + (showPct ? 1 + PCT_W : 0) + CLOSE.length
+    const leftOf = () => cols - rightOf() - 1 - 2
+    if (leftOf() < MIN_LEFT) showPct = false
+    if (leftOf() < MIN_LEFT) barW = Math.ceil(barW / 2)
+    const rightW = rightOf()
+    const leftW = Math.max(0, leftOf())
     const oneLine = (t: string) => t.replace(/\s+/g, ' ').trim()
     const stepOf = (r: Row) => oneLine(r.count && !r.step.includes(r.count) ? `${r.count} ${r.step}` : r.step)
 
@@ -422,8 +429,8 @@ export const register: Register = (on, options) => {
                 <Text dimColor>{before}</Text>
                 <Text color={color}>{filled}</Text>
                 <Text dimColor>{after}</Text>
-                <Text> </Text>
-                <Text>{pctText(r.pct, r.isGuess, done)}</Text>
+                {showPct ? <Text> </Text> : null}
+                {showPct ? <Text>{pctText(r.pct, r.isGuess, done)}</Text> : null}
                 <Button key={`close:${r.key}`} label={CLOSE} plain dimColor role="dismiss" onPress={() => close(r)} />
               </Box>
             </Box>
@@ -437,6 +444,7 @@ export const register: Register = (on, options) => {
 const SECS_W = 6 // "59m59s", "23h59m"
 const PCT_W = 5 // "~100%"
 const CLOSE = ' × ' // the close button's whole hit area
+const MIN_LEFT = 20 // cells a title (and step) should have before the bar gives way
 
 /** The percentage, always exactly PCT_W cells, right-aligned. */
 function pctText(pct: number | null, isGuess: boolean, done: boolean): string {
