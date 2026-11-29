@@ -1,0 +1,21 @@
+{
+  "name": "progress-bars",
+  "version": "0.1.0",
+  "description": "Live progress bars above the prompt for running shell tasks, fed by .progress_<id> files, background-task logs, or both.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "nudge": {
+      "type": "string",
+      "title": "Ask Claude to attach a progress watcher",
+      "description": "When a background task runs with no progress info: auto = add a note to a running turn, or start a short turn if idle; note = only add a note; off = never.",
+      "default": "auto",
+      "options": ["auto", "note", "off"]
+    },
+    "nudgeAfterSeconds": {
+      "type": "number",
+      "title": "Nudge after (seconds)",
+      "description": "How long a background task runs without progress info before the nudge.",
+      "default": 45
+    }
+  }
+}
