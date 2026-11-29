@@ -19,6 +19,11 @@ const tasksAtom = atom({ plugin: 'progress-bars', key: 'tasks' } as const, [] as
 const viewAtom = atom({ plugin: 'progress-bars', key: 'view' } as const, { rows: [], frame: 0 } as View, {
   shape: 'view-1',
 })
+const dismissedAtom = atom(
+  { plugin: 'progress-bars', key: 'dismissed' } as const,
+  {} as Record<string, number>,
+  { shape: 'dismissed-1' },
+)
 
 const TICK_MS = 400
 const LINGER_MS = 2000 // keep a finished row this long
@@ -224,8 +229,17 @@ async function tick(s: $) {
       await update(s, tasksAtom, list => list.filter(t => set.has(t.id) || t.endedAt === null))
     }
 
-    rows.sort((a, b) => a.startedAt - b.startedAt)
-    const shown = rows.slice(-MAX_ROWS)
+    // Rows the person closed stay hidden while the same run is on screen; a
+    // fresh run under the same key (new startedAt) shows again.
+    const dismissed = await read(s, dismissedAtom)
+    const live = Object.keys(dismissed).filter(k => rows.some(r => r.key === k && r.startedAt === dismissed[k]))
+    if (live.length !== Object.keys(dismissed).length) {
+      await update(s, dismissedAtom, d => Object.fromEntries(live.map(k => [k, d[k] ?? 0])))
+    }
+    const visible = rows.filter(r => dismissed[r.key] !== r.startedAt)
+
+    visible.sort((a, b) => a.startedAt - b.startedAt)
+    const shown = visible.slice(-MAX_ROWS)
     const animating = shown.some(r => r.endedAt === null)
     // Seconds resolution is enough for the elapsed column; frames only while something runs.
     const viewKey = JSON.stringify(shown.map(r => ({ ...r, now: Math.floor(r.now / 1000) })))
@@ -244,7 +258,7 @@ async function tick(s: $) {
 // Every shell call is tracked, cooperative or not.
 async function trackShell<R extends { text?: string; isError?: true; deny?: string }>(
   s: $,
-  call: { tool_use_id: string; tool: string; command: string; description?: string },
+  call: { tool_use_id: string; tool: string; command: string; description?: string; background?: boolean },
   run: () => Promise<R>,
 ): Promise<R> {
   const startedAt = await s.clock.now()
@@ -267,7 +281,9 @@ async function trackShell<R extends { text?: string; isError?: true; deny?: stri
   let ok = false
   try {
     const ran = await run()
-    bg = ran.deny === undefined && !ran.isError ? parseBackgroundLaunch(ran.text ?? '') : null
+    // Only a call sent to the background can launch one: a foreground command
+    // whose output merely contains the launch text (cat of a test) must not.
+    bg = call.background && ran.deny === undefined && !ran.isError ? parseBackgroundLaunch(ran.text ?? '') : null
     ok = ran.deny === undefined && ran.isError !== true
     return ran
   } finally {
@@ -310,10 +326,18 @@ export const register: Register = (on, options) => {
   })
 
   on('tool.call', { tool: 'Bash' }, (s, e, next) =>
-    trackShell(s, { tool_use_id: e.tool_use_id, tool: 'Bash', command: e.command, description: e.description }, () => next(e)),
+    trackShell(
+      s,
+      { tool_use_id: e.tool_use_id, tool: 'Bash', command: e.command, description: e.description, background: e.run_in_background === true },
+      () => next(e),
+    ),
   ).catch((s, e, next) => next(e))
   on('tool.call', { tool: 'PowerShell' }, (s, e, next) =>
-    trackShell(s, { tool_use_id: e.tool_use_id, tool: 'PowerShell', command: e.command, description: e.description }, () => next(e)),
+    trackShell(
+      s,
+      { tool_use_id: e.tool_use_id, tool: 'PowerShell', command: e.command, description: e.description, background: e.run_in_background === true },
+      () => next(e),
+    ),
   ).catch((s, e, next) => next(e))
 
   // Background task stopped by Claude.
@@ -352,12 +376,23 @@ export const register: Register = (on, options) => {
     if (e.props.hasSurvey) return next(e)
     const view = await read(s, viewAtom)
     if (view.rows.length === 0) return next(e)
-    const { Box, Text } = s.ui.resolve(e)
+    const { Box, Button, Text } = s.ui.resolve(e)
     const cols = Math.max(30, e.props.bodyColumns)
-    const nameW = Math.max(10, Math.min(28, Math.floor(cols * 0.24)))
     const barW = cols >= 100 ? 24 : cols >= 70 ? 16 : 10
-    const fixed = 2 + nameW + 1 + barW + 1 + 5 + 1 + 6 + 1
-    const stepW = Math.max(0, cols - fixed)
+    // Right-hand cluster, every cell reserved: "  1m05s ████░░░░ ~100% × "
+    // (the spaces around × belong to the button, so they are clickable too)
+    const rightW = SECS_W + 1 + barW + 1 + PCT_W + CLOSE.length
+    // Left side: the cells up to the bar, less the glyph and one spare cell at
+    // the end so the line never touches the terminal's last column (that wraps).
+    const leftW = Math.max(0, cols - rightW - 1 - 2)
+    const oneLine = (t: string) => t.replace(/\s+/g, ' ').trim()
+    const stepOf = (r: Row) => oneLine(r.count && !r.step.includes(r.count) ? `${r.count} ${r.step}` : r.step)
+
+    const close = async (r: Row) => {
+      await update(s, dismissedAtom, d => ({ ...d, [r.key]: r.startedAt }))
+      lastViewKey = '' // let the next tick redraw from scratch
+      await update(s, viewAtom, v => ({ ...v, rows: v.rows.filter(x => x.key !== r.key) }))
+    }
 
     return (
       <Box flexDirection="column">
@@ -365,22 +400,32 @@ export const register: Register = (on, options) => {
           const done = r.endedAt !== null
           const color = done ? (r.ok ? 'success' : 'error') : 'claude'
           const glyph = done ? (r.ok ? '✓ ' : '✗ ') : `${SPIN[view.frame % SPIN.length]} `
-          const [filled, empty] = bar(r.pct, barW, view.frame, done)
-          const pctText = r.pct === null ? (done ? '' : ' ··') : `${r.isGuess ? '~' : ''}${Math.round(r.pct)}%`
+          const [before, filled, after] = bar(r.pct, barW, view.frame, done)
           const secs = Math.max(0, Math.round(((r.endedAt ?? r.now) - r.startedAt) / 1000))
+          const step = stepOf(r)
+          // The title takes what it needs of this row's space; the step gets the
+          // rest. The title is cut only when it alone reaches the bar.
+          const name = oneLine(r.name)
+          const nameW = Math.min(name.length, leftW)
+          const stepW = Math.max(0, leftW - nameW - 1)
           return (
-            <Box flexDirection="row">
-              <Text color={color}>{glyph}</Text>
-              <Text weight="semibold">{fit(r.name, nameW)}</Text>
-              <Text> </Text>
-              <Text color={color}>{filled}</Text>
-              <Text dimColor>{empty}</Text>
-              <Text> </Text>
-              <Text>{pctText.padStart(5)}</Text>
-              <Text> </Text>
-              <Text dimColor>{fmtSecs(secs).padStart(6)}</Text>
-              <Text> </Text>
-              <Text dimColor>{fit(r.count && !r.step.includes(r.count) ? `${r.count} ${r.step}` : r.step, stepW)}</Text>
+            <Box key={r.key} flexDirection="row" width={cols}>
+              <Box flexDirection="row" flexGrow={1} flexShrink={1}>
+                <Text color={color}>{glyph}</Text>
+                <Text weight="semibold">{fit(name, nameW)}</Text>
+                <Text>{nameW < leftW ? ' ' : ''}</Text>
+                <Text dimColor>{fit(step, stepW)}</Text>
+              </Box>
+              <Box flexDirection="row" flexShrink={0} width={rightW}>
+                <Text dimColor>{fmtSecs(secs).padStart(SECS_W)}</Text>
+                <Text> </Text>
+                <Text dimColor>{before}</Text>
+                <Text color={color}>{filled}</Text>
+                <Text dimColor>{after}</Text>
+                <Text> </Text>
+                <Text>{pctText(r.pct, r.isGuess, done)}</Text>
+                <Button key={`close:${r.key}`} label={CLOSE} plain dimColor role="dismiss" onPress={() => close(r)} />
+              </Box>
             </Box>
           )
         })}
@@ -389,24 +434,39 @@ export const register: Register = (on, options) => {
   })
 }
 
+const SECS_W = 6 // "59m59s", "23h59m"
+const PCT_W = 5 // "~100%"
+const CLOSE = ' × ' // the close button's whole hit area
+
+/** The percentage, always exactly PCT_W cells, right-aligned. */
+function pctText(pct: number | null, isGuess: boolean, done: boolean): string {
+  const t = pct === null ? (done ? '' : '··') : `${isGuess ? '~' : ''}${Math.round(Math.max(0, Math.min(100, pct)))}%`
+  return t.padStart(PCT_W).slice(-PCT_W)
+}
+
 const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
 const EIGHTHS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
 
-/** [filled part, empty part] of a bar `w` cells wide. Indeterminate: a bouncing block. */
-function bar(pct: number | null, w: number, frame: number, done: boolean): [string, string] {
+/**
+ * [empty before, filled, empty after] of a bar `w` cells wide, always `w` cells
+ * in all. Indeterminate: a block a third of the bar wide sweeps left to right,
+ * sliding in at the left edge and out at the right, then starts over.
+ */
+export function bar(pct: number | null, w: number, frame: number, done: boolean): [string, string, string] {
   if (pct === null) {
-    if (done) return ['', '░'.repeat(w)]
-    const block = 3
-    const span = w - block
-    const p = frame % (2 * span)
-    const pos = p <= span ? p : 2 * span - p
-    return [`${'░'.repeat(pos)}${'█'.repeat(block)}`, '░'.repeat(w - pos - block)]
+    if (done) return ['', '', '░'.repeat(w)]
+    const block = Math.max(1, Math.round(w / 3))
+    const speed = Math.max(1, Math.round(w / 12)) // cells per frame: a sweep takes ~12 frames whatever the width
+    const lead = ((frame * speed) % (w + block)) // the block's right edge, 0..w+block-1
+    const start = Math.max(0, lead - block)
+    const end = Math.min(w, lead)
+    return ['░'.repeat(start), '█'.repeat(end - start), '░'.repeat(w - end)]
   }
   const cells = (Math.max(0, Math.min(100, pct)) / 100) * w
   const full = Math.floor(cells)
   const part = EIGHTHS[Math.floor((cells - full) * 8)] ?? ''
   const filled = '█'.repeat(full) + part
-  return [filled, '░'.repeat(Math.max(0, w - full - (part ? 1 : 0)))]
+  return ['', filled, '░'.repeat(Math.max(0, w - full - (part ? 1 : 0)))]
 }
 
 function fit(s: string, w: number): string {

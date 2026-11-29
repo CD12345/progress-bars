@@ -1,12 +1,14 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { guessFromLine, idsInCommand, parseBackgroundLaunch, parseLogTail, parseNotifications, parseProgress } from './parse'
+import { bar } from './register'
 
 const BAND = {
   plugin: 'progress-bars',
   component: 'AbovePrompt',
   props: {
     hasSurvey: false,
+    isCollapsed: false,
     isWorking: true,
     maxRows: 10,
     bodyColumns: 110,
@@ -166,4 +168,78 @@ test('a background task with no measurable progress gets one nudge', async ($, o
   const nudges = submitted.filter(t => t.includes('[progress-bars mod]'))
   expect(nudges.length).toBe(1)
   expect(nudges[0]).toContain('.progress_bg1')
+})
+
+test('the bar cluster keeps its width as the percentage grows, and × closes a row', async ($, on) => {
+  const path = `${DIR}/.progress_dl`
+  const files: Record<string, string> = { [path]: '@name Download\n@total 1000\n@at 5\n' }
+  const clock = world(on, files)
+  on('tool.call', () => new Promise(() => undefined)) // runs until the test ends
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  void $.tool.call({ tool: 'Bash', command: 'CLAUDE_PROGRESS_ID=dl ./fetch.sh', description: 'Fetch' })
+  await clock.advance(3000)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^ {3}1%$/ }))).toBeDefined()
+
+  files[path] += '@at 1000\n'
+  await clock.advance(800)
+  expect((await ui.find({ type: 'Text', text: /^ 100%$/ }))).toBeDefined()
+
+  expect((await ui.find({ key: 'close:f:dl' }))?.text).toBe(' × ')
+  await ui.press({ key: 'close:f:dl' })
+  await clock.advance(800)
+  expect((await ui.find({ type: 'Text', text: /Download/ }))).toBeUndefined()
+  expect((await ui.find({ type: 'Text', text: /engine/ }))).toBeDefined()
+  await ui.unmount()
+})
+
+test('a foreground command whose output quotes a launch line is not a background task', async ($, on) => {
+  const clock = world(on, {})
+  on('tool.call', () => ({ result: {}, text: `Command running in background with ID: bg1. Output is being written to: ${OUT}.` }))
+  const submitted: string[] = []
+  on('prompt.submit', (_, e) => {
+    submitted.push(e.text)
+    return { text: e.text }
+  })
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.tool.call({ tool: 'Bash', command: 'cat hooks/progress.test.tsx', description: 'Show tests' })
+  await clock.advance(100_000)
+  expect(submitted.filter(t => t.includes('[progress-bars mod]')).length).toBe(0)
+})
+
+test('a long title is shown whole when the line has room for it', async ($, on) => {
+  const name = 'Download and verify the full validation dataset' // 47 chars
+  const files: Record<string, string> = { [`${DIR}/.progress_v`]: `@name ${name}\n@total 10\n@at 3 checking shard 3\n` }
+  const clock = world(on, files)
+  on('tool.call', () => new Promise(() => undefined))
+
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  void $.tool.call({ tool: 'Bash', command: 'CLAUDE_PROGRESS_ID=v ./get.sh', description: 'Get' })
+  await clock.advance(3000)
+
+  const ui = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: name }))?.text).toBe(name)
+  expect((await ui.find({ type: 'Text', text: /^3\/10 checking shar…$/ }))).toBeDefined() // the step yields, not the title
+  await ui.unmount()
+})
+
+test('the indeterminate bar is a third-wide block sweeping left to right, then wrapping', async () => {
+  for (const w of [10, 16, 24]) {
+    let lastEnd = -1
+    let wraps = 0
+    for (let f = 0; f < 60; f++) {
+      const [before, filled, after] = bar(null, w, f, false)
+      expect(before.length + filled.length + after.length).toBe(w)
+      expect(filled.length).toBeLessThanOrEqual(Math.round(w / 3))
+      const end = before.length + filled.length
+      if (end < lastEnd) wraps += 1 // never moves left, except starting over
+      lastEnd = end
+    }
+    expect(wraps).toBeGreaterThan(0)
+  }
+  // Mid-sweep the block is whole: 8 of 24 cells.
+  expect(bar(null, 24, 6, false)[1].length).toBe(8)
 })

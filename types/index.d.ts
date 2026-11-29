@@ -39,6 +39,8 @@ declare module 'claude-code' {
     'progress-bars': {
       tasks: Shaped<ShellTask[]>
       view: Shaped<View>
+      /** rows the person closed: row key -> that row's startedAt when closed */
+      dismissed: Shaped<Record<string, number>>
     }
   }
 }
